@@ -146,10 +146,10 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<ConnectedDatagram> {
-        // The outbound socket is shared across ALL destinations from the same
-        // client (keyed by src_addr only in the dispatcher). Use a dual-stack
-        // socket so one socket can send to both IPv4 and IPv6 destinations
-        // without EAFNOSUPPORT.
+        // The dispatcher shares the outbound socket across all IP destinations
+        // and STUN servers of a client, and a name can resolve to either
+        // family. Use a dual-stack socket so one socket can send to both IPv4
+        // and IPv6 destinations without EAFNOSUPPORT.
         // Our own dials, like DNS, have one destination. A loopback one is
         // unreachable through a physical interface.
         let to_loopback = sess.typ == Type::Ignore

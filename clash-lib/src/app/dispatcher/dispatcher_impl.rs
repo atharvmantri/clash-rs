@@ -421,20 +421,29 @@ impl Dispatcher {
                 else {
                     return;
                 };
+                let handlers = handlers_in_use(&handler).await;
+                let direct = resolves_names(&handlers);
+                // One socket sends in order, so a lookup holds up its other
+                // destinations, and it can't tell apart the replies for two
+                // names on one server. IPs keep sharing a source port, also
+                // while the reverse cache briefly knows a name for them.
+                let own_association = direct
+                    && route.dest.is_domain()
+                    && (packet.dst_addr.is_domain() || resolver.fake_ip_enabled());
                 let key = OutboundHandleKey {
                     outbound_name: route.outbound_name.clone(),
                     src_addr: packet.src_addr.clone().must_into_socket_addr(),
-                    destination: None,
+                    destination: own_association.then(|| route.dest.clone()),
                     iface: route.sess.iface.as_ref().map(|iface| iface.index),
                 };
-                let handlers =
-                    UdpSessionHandlers::new(&handlers_in_use(&handler).await);
                 outbound_handle_guard
                     .dispatch(
                         key,
-                        handlers,
+                        UdpSessionHandlers::new(&handlers),
                         (packet, route.dest.clone()),
-                        single_udp_destination(&handler),
+                        async {
+                            own_association || single_udp_destination(&handler).await
+                        },
                         |forwarder, activity| {
                             tokio::spawn(connect_udp_association(
                                 handler.clone(),
@@ -446,6 +455,7 @@ impl Dispatcher {
                                 forwarder,
                                 remote_receiver_w.clone(),
                                 activity,
+                                direct,
                             ))
                         },
                     )
@@ -695,6 +705,18 @@ async fn handlers_in_use(handler: &AnyOutboundHandler) -> Vec<AnyOutboundHandler
     used
 }
 
+/// Whether `handlers` (from `handlers_in_use`) end at DIRECT, which looks up
+/// names itself. Not for a relay, where another hop may do that, or a group
+/// that picks its member on connect.
+fn resolves_names(handlers: &[AnyOutboundHandler]) -> bool {
+    handlers
+        .last()
+        .is_some_and(|last| matches!(last.proto(), OutboundType::Direct))
+        && !handlers
+            .iter()
+            .any(|handler| matches!(handler.proto(), OutboundType::Relay))
+}
+
 /// Whether a UDP association through `handler` may only reach the destination
 /// it was opened for. A group that picks its member on connect counts as
 /// limited when any member is.
@@ -801,6 +823,7 @@ async fn connect_udp_association(
     forwarder: PacketReceiver,
     replies: tokio::sync::mpsc::Sender<UdpPacket>,
     activity: Activity,
+    direct: bool,
 ) {
     debug!("building {} outbound datagram connecting", sess);
     sess.quality_run = manager.proxy_quality().run();
@@ -847,7 +870,7 @@ async fn connect_udp_association(
         biased;
         _ = closed => {}
         _ = relay_udp_session(
-            remote_w, remote_r, forwarder, replies, sess, activity, tracker,
+            remote_w, remote_r, forwarder, replies, sess, activity, tracker, direct,
         ) => {}
     }
 }
@@ -865,7 +888,9 @@ const ORIG_MAP_MAX: usize = 256;
 /// The local -> remote arm rewrites dst_addr to the logical destination (from
 /// reverse_lookup) and saves the original for src_addr restoration. Returns
 /// when the outbound stream ends, the session's forwarder is closed, or the
-/// outbound sink can never send again.
+/// outbound sink can never send again. `direct` replies carry their real
+/// source, so an unknown one is a third party.
+#[allow(clippy::too_many_arguments)]
 async fn relay_udp_session<W, R>(
     mut remote_w: W,
     mut remote_r: R,
@@ -874,6 +899,7 @@ async fn relay_udp_session<W, R>(
     sess: Session,
     activity: Activity,
     tracker: Tracker,
+    direct: bool,
 ) where
     W: futures::Sink<UdpPacket, Error = std::io::Error> + Unpin + Send + 'static,
     R: futures::Stream<Item = UdpPacket> + Unpin,
@@ -884,7 +910,7 @@ async fn relay_udp_session<W, R>(
     // Only kept while the session has had a single destination: with several,
     // an unmatched IP reply cannot be attributed and keeps its real source.
     let mut sole_orig: Option<SocksAddr> = None;
-    let mut many_origs = false;
+    let mut many_origs = direct;
     // A domain source can't reach IP-only inbounds such as TUN, so it still
     // falls back to the latest destination.
     let mut last_orig: Option<SocksAddr> = None;
@@ -1051,7 +1077,7 @@ const UDP_SESSION_SWEEP: Duration = Duration::from_secs(10);
 /// A full queue drops the packet rather than wait for the outbound.
 const UDP_SESSION_QUEUE: usize = 256;
 /// Associations one client socket may have through an outbound that needs one
-/// per destination: each can be a TCP connection of its own.
+/// per destination: each can be a TCP connection or UDP socket of its own.
 const UDP_SESSION_MAX_DESTINATIONS: usize = 256;
 /// New flows of an inbound session that may wait for DNS at a time.
 const ROUTING_MAX: usize = 256;
@@ -1213,47 +1239,61 @@ impl TimeoutUdpSessionManager {
         }
     }
 
-    /// Queues `item` on the client's shared association (`shared_key`) or on
-    /// its own one for this destination, starting one with `start` when there
-    /// is neither. `single_destination` says which kind to start. Never waits
-    /// for the outbound: `start` must spawn the connect, packets queue while it
+    /// Queues `item` on the client's shared association or on its own one for
+    /// this destination, starting one with `start` when there is neither.
+    /// `single_destination` says which kind to start. A `key` with a
+    /// destination stays off the shared one until a STUN packet goes there:
+    /// STUN has to see the port that peers are contacted from. Never waits for
+    /// the outbound: `start` must spawn the connect, packets queue while it
     /// runs, and a full queue drops the packet.
     async fn dispatch(
         &self,
-        shared_key: OutboundHandleKey,
+        key: OutboundHandleKey,
         handlers: UdpSessionHandlers,
         item: (UdpPacket, SocksAddr),
         single_destination: impl Future<Output = bool>,
         start: impl FnOnce(PacketReceiver, Activity) -> JoinHandle<()>,
     ) {
+        let isolated = key.destination.is_some();
+        let stun = isolated && is_stun(&item.0.data);
+        let shared_key = OutboundHandleKey {
+            destination: None,
+            ..key
+        };
         let own_key = || OutboundHandleKey {
             destination: Some(item.1.clone()),
             ..shared_key.clone()
         };
+        let find = |map: &OutboundHandleMap| {
+            map.get_live(&shared_key, &handlers)
+                .filter(|val| !isolated || val.stun_servers.contains(&item.1))
+                .or_else(|| map.get_live(&own_key(), &handlers).filter(|_| !stun))
+                .map(|val| val.sender.clone())
+        };
         let live = {
             let map = self.map.read().await;
-            map.get_live_sender(&shared_key, &handlers)
-                .or_else(|| map.get_live_sender(&own_key(), &handlers))
+            find(&map)
         };
         let sender = if let Some(sender) = live {
             sender
         } else {
-            let own_key = own_key();
-            let single_destination = single_destination.await;
+            let single_destination = single_destination.await && !stun;
+            let key = if single_destination {
+                own_key()
+            } else {
+                shared_key.clone()
+            };
             let mut map = self.map.write().await;
-            map.evict_stale(&shared_key, &handlers);
-            match map
-                .get_live_sender(&shared_key, &handlers)
-                .or_else(|| map.get_live_sender(&own_key, &handlers))
-            {
+            map.evict_stale(&key, &handlers);
+            let live = find(&map).or_else(|| {
+                map.get_live(&key, &handlers).map(|val| val.sender.clone())
+            });
+            let sender = match live {
                 Some(sender) => sender,
                 None => {
-                    let key = if single_destination {
-                        map.make_room(&own_key);
-                        own_key
-                    } else {
-                        shared_key
-                    };
+                    if single_destination {
+                        map.make_room(&key);
+                    }
                     let (sender, forwarder) =
                         tokio::sync::mpsc::channel(UDP_SESSION_QUEUE);
                     let activity = Activity::new();
@@ -1262,7 +1302,14 @@ impl TimeoutUdpSessionManager {
                     map.insert(key, handlers, rw_handle, sender.clone(), activity);
                     sender
                 }
+            };
+            if stun
+                && let Some(shared) = map.0.get_mut(&shared_key)
+                && shared.stun_servers.len() < UDP_SESSION_MAX_DESTINATIONS
+            {
+                shared.stun_servers.insert(item.1.clone());
             }
+            sender
         };
         match sender.try_send(item) {
             Ok(()) => {}
@@ -1278,14 +1325,28 @@ impl TimeoutUdpSessionManager {
     }
 }
 
+/// Whether `data` is a STUN message with the magic cookie (RFC 8489 section 5).
+fn is_stun(data: &[u8]) -> bool {
+    matches!(
+        data,
+        [kind, _, high, low, 0x21, 0x12, 0xa4, 0x42, rest @ ..]
+            if *kind < 0x40
+                && *low & 3 == 0
+                // The length leaves out the header, of which 12 bytes remain.
+                && rest.len() == 12 + usize::from(u16::from_be_bytes([*high, *low]))
+    )
+}
+
 /// Key identifying a unique UDP NAT session.
-/// Scoped to (outbound, client source) — one socket per client, full cone NAT.
+/// Scoped to (outbound, client source) — one socket per client, full cone NAT,
+/// unless `destination` is set.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct OutboundHandleKey {
     outbound_name: String,
     src_addr: SocketAddr,
-    /// Set when the outbound's associations reach a single destination, so
-    /// each destination gets its own.
+    /// Set when the outbound's associations reach a single destination, and
+    /// for names that DIRECT resolves, so each destination gets its own. STUN
+    /// servers use the shared one.
     destination: Option<SocksAddr>,
     /// Index of the interface the outbound socket is bound to. Flows routed
     /// through different interfaces must not share a socket.
@@ -1321,6 +1382,9 @@ struct OutboundHandleVal {
     rw_handle: JoinHandle<()>,
     sender: OutboundPacketSender,
     activity: Activity,
+    /// Names that keep using this shared association, also for packets that are
+    /// not STUN, such as TURN data.
+    stun_servers: HashSet<SocksAddr>,
 }
 
 struct OutboundHandleMap(HashMap<OutboundHandleKey, OutboundHandleVal>);
@@ -1345,20 +1409,20 @@ impl OutboundHandleMap {
                 rw_handle,
                 sender,
                 activity,
+                stun_servers: HashSet::new(),
             },
         );
     }
 
-    /// The sender of a live association for `key`; never evicts.
-    fn get_live_sender(
+    /// The live association for `key`; never evicts.
+    fn get_live(
         &self,
         key: &OutboundHandleKey,
         handlers: &UdpSessionHandlers,
-    ) -> Option<OutboundPacketSender> {
+    ) -> Option<&OutboundHandleVal> {
         self.0
             .get(key)
             .filter(|val| !val.sender.is_closed() && val.handlers.matches(handlers))
-            .map(|val| val.sender.clone())
     }
 
     /// Ends this client's associations that are closed or were opened through
@@ -1379,10 +1443,15 @@ impl OutboundHandleMap {
         });
     }
 
-    /// Ends this client's longest idle association when it has
-    /// `UDP_SESSION_MAX_DESTINATIONS` of them.
+    /// Ends this client's longest idle association for a single destination
+    /// when it has `UDP_SESSION_MAX_DESTINATIONS` of them. The shared one
+    /// stays: its peers rely on the source port.
     fn make_room(&mut self, client: &OutboundHandleKey) {
-        let own = || self.0.iter().filter(|(key, _)| key.same_client(client));
+        let own = || {
+            self.0.iter().filter(|(key, _)| {
+                key.destination.is_some() && key.same_client(client)
+            })
+        };
         if own().count() < UDP_SESSION_MAX_DESTINATIONS {
             return;
         }
@@ -1410,6 +1479,8 @@ impl Drop for OutboundHandleMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::def::DNSMode;
+    use anyhow::Context as _;
 
     #[test]
     fn relay_buffer_size_defaults_per_target_and_keeps_explicit() {
@@ -1449,12 +1520,12 @@ mod tests {
 
         // Receiver alive: the cached sender is reused.
         map.evict_stale(&udp_key(), &route());
-        assert!(map.get_live_sender(&udp_key(), &route()).is_some());
+        assert!(map.get_live(&udp_key(), &route()).is_some());
 
         // Receiver dropped (its rw_handle ended): the entry is evicted so the
         // caller rebuilds the association instead of writing to a dead channel.
         drop(rx);
-        assert!(map.get_live_sender(&udp_key(), &route()).is_none());
+        assert!(map.get_live(&udp_key(), &route()).is_none());
         map.evict_stale(&udp_key(), &route());
         assert!(map.0.is_empty());
     }
@@ -1574,6 +1645,7 @@ mod tests {
             sess,
             Activity::new(),
             tracker,
+            false,
         ));
         (handle, fwd_tx, closes)
     }
@@ -1637,6 +1709,7 @@ mod tests {
                 packets,
                 local,
                 Activity::new(),
+                true,
             ));
             reply
                 .send(UdpPacket::new(b"reply".to_vec(), packet().1, packet().1))
@@ -1718,6 +1791,7 @@ mod tests {
                     sess,
                     activity,
                     tracker(),
+                    false,
                 ))
             },
         )
@@ -1757,6 +1831,7 @@ mod tests {
                 sess,
                 Activity::new(),
                 tracker(),
+                false,
             ));
             for (fake, domain) in targets {
                 let fake: SocksAddr = fake.parse().unwrap();
@@ -1954,10 +2029,14 @@ mod tests {
         let before = [in_use(&outer).await, in_use(&relay).await];
         assert!(before[0].matches(&in_use(&outer).await));
         assert!(before[1].matches(&in_use(&relay).await));
+        assert!(!resolves_names(&handlers_in_use(&outer).await));
         inner.select("direct").await?;
         assert!(!before[0].matches(&in_use(&outer).await));
         assert!(!before[1].matches(&in_use(&relay).await));
         assert!(single_udp_destination(&relay).await);
+        assert!(resolves_names(&handlers_in_use(&outer).await));
+        // The hop before DIRECT gets the name.
+        assert!(!resolves_names(&handlers_in_use(&relay).await));
         Ok(())
     }
 
@@ -1994,7 +2073,15 @@ mod tests {
             destination: Some((std::net::Ipv4Addr::LOCALHOST, port).into()),
             ..udp_key()
         };
-        let mut receivers = vec![];
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let mut receivers = vec![rx];
+        map.insert(
+            udp_key(),
+            UdpSessionHandlers::new(std::slice::from_ref(&handler)),
+            tokio::spawn(async {}),
+            tx,
+            Activity::new(),
+        );
         for port in 0..UDP_SESSION_MAX_DESTINATIONS as u16 + 1 {
             tokio::time::advance(Duration::from_millis(1)).await;
             let (tx, rx) = tokio::sync::mpsc::channel(1);
@@ -2008,7 +2095,8 @@ mod tests {
                 Activity::new(),
             );
         }
-        assert_eq!(map.0.len(), UDP_SESSION_MAX_DESTINATIONS);
+        assert_eq!(map.0.len(), UDP_SESSION_MAX_DESTINATIONS + 1);
+        assert!(map.0.contains_key(&udp_key()), "the shared one stays");
         assert!(!map.0.contains_key(&key(0)), "the longest idle one ends");
         assert!(map.0.contains_key(&key(1)));
     }
@@ -2068,9 +2156,13 @@ mod tests {
             .expect("packet delivered");
     }
 
-    /// Rules that wait for DNS hold up the packets of their own flow only.
-    #[tokio::test]
-    async fn a_slow_dns_lookup_does_not_block_other_flows() -> anyhow::Result<()> {
+    /// A dispatcher with DIRECT as its only outbound and `dns` as nameserver.
+    async fn direct_dispatcher(
+        dns: SocketAddr,
+        enhance_mode: DNSMode,
+        rules: Vec<crate::config::rule::RuleType>,
+        mode: RunMode,
+    ) -> anyhow::Result<Dispatcher> {
         use crate::{
             app::{
                 dns::{
@@ -2082,16 +2174,13 @@ mod tests {
                 remote_content_manager::ProxyHealth,
                 router::Router,
             },
-            config::rule::RuleType,
-            proxy::{datagram::ChannelDatagram, direct},
+            proxy::direct,
         };
-        use tokio::net::UdpSocket;
 
-        let dns = UdpSocket::bind("127.0.0.1:0").await?;
         let nameserver = NameServer {
             net: DNSNetMode::Udp,
             host: url::Host::Ipv4(std::net::Ipv4Addr::LOCALHOST),
-            port: dns.local_addr()?.port(),
+            port: dns.port(),
             path: None,
             interface: None,
             proxy: None,
@@ -2100,6 +2189,8 @@ mod tests {
             EnhancedResolver::new(
                 Config {
                     nameserver: vec![nameserver],
+                    enhance_mode,
+                    fake_ip_range: "198.18.0.1/16".parse()?,
                     ..Default::default()
                 },
                 ThreadSafeCacheFile::new("", false),
@@ -2125,7 +2216,7 @@ mod tests {
         })
         .await?;
         let router = Router::new(
-            vec![RuleType::new("IP-CIDR", "127.0.0.0/8", PROXY_DIRECT, None)?],
+            rules,
             HashMap::new(),
             resolver.clone(),
             None,
@@ -2133,15 +2224,308 @@ mod tests {
             None,
             ".".to_owned(),
         )?;
-        let dispatcher = Dispatcher::new(DispatcherOptions {
+        Ok(Dispatcher::new(DispatcherOptions {
             outbound_manager: Arc::new(outbounds),
             router: Arc::new(router),
             resolver,
-            mode: RunMode::Rule,
+            mode,
             statistics_manager: Manager::new(),
             tcp_buffer_size: None,
             default_interface: Default::default(),
-        });
+        }))
+    }
+
+    /// The reply to an A query: 127.0.0.1.
+    fn dns_reply(query: &[u8]) -> Vec<u8> {
+        // The question ends 4 bytes after the root label.
+        let name = query[12..].iter().position(|b| *b == 0).unwrap_or(0);
+        let mut reply = query[..12 + name + 5].to_vec();
+        reply[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+        reply.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+        reply
+    }
+
+    /// A STUN binding request without attributes.
+    const STUN: &[u8] = b"\x00\x01\x00\x00\x21\x12\xa4\x42transaction.";
+
+    #[test]
+    fn only_whole_stun_messages_are_stun() {
+        let with = |index: usize, byte| {
+            let mut message = STUN.to_vec();
+            message[index] = byte;
+            message
+        };
+        assert!(is_stun(STUN));
+        assert!(is_stun(&[&with(3, 4)[..], &[0; 4]].concat()));
+        for other in [
+            vec![],
+            STUN[..19].to_vec(),
+            [STUN, &[0]].concat(),
+            // A length that is wrong, or not a multiple of 4.
+            with(3, 4),
+            [&with(3, 1)[..], &[0]].concat(),
+            // QUIC sets one of the first two bits.
+            with(0, 0x40),
+            with(0, 0x80),
+            with(4, 0),
+        ] {
+            assert!(!is_stun(&other), "{other:?}");
+        }
+    }
+
+    /// One client socket whose packets all go to DIRECT. Every name is at
+    /// 127.0.0.1, except slow.test, which gets no answer.
+    struct DirectClient {
+        resolver: ThreadSafeDNSResolver,
+        packets: tokio::sync::mpsc::Sender<UdpPacket>,
+        replies: tokio::sync::mpsc::Receiver<UdpPacket>,
+        /// Gets an item once slow.test is looked up.
+        slow_lookups: tokio::sync::mpsc::Receiver<()>,
+    }
+
+    impl DirectClient {
+        async fn new(enhance_mode: DNSMode) -> anyhow::Result<Self> {
+            let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let dispatcher = direct_dispatcher(
+                dns.local_addr()?,
+                enhance_mode,
+                vec![],
+                RunMode::Direct,
+            )
+            .await?;
+            let (looked_up, slow_lookups) = tokio::sync::mpsc::channel(1);
+            tokio::spawn(async move {
+                let mut buf = [0; 512];
+                while let Ok((n, from)) = dns.recv_from(&mut buf).await {
+                    if buf[..n].windows(4).any(|label| label == b"slow") {
+                        let _ = looked_up.try_send(());
+                    } else {
+                        let _ = dns.send_to(&dns_reply(&buf[..n]), from).await;
+                    }
+                }
+            });
+            let (inbound, replies) = tokio::sync::mpsc::channel(8);
+            let (packets, outbound) = tokio::sync::mpsc::channel(8);
+            // The session goes on without its close sender.
+            let _close = dispatcher
+                .dispatch_datagram(
+                    Session {
+                        network: Network::Udp,
+                        ..Default::default()
+                    },
+                    Box::new(crate::proxy::datagram::ChannelDatagram::new(
+                        inbound, outbound,
+                    )),
+                )
+                .await;
+            Ok(Self {
+                resolver: dispatcher.resolver.clone(),
+                packets,
+                replies,
+                slow_lookups,
+            })
+        }
+
+        /// Where the client sends packets for `name`: to its fake IP, if they
+        /// are on.
+        async fn address(&self, name: &str, port: u16) -> anyhow::Result<SocksAddr> {
+            if !self.resolver.fake_ip_enabled() {
+                return Ok(SocksAddr::Domain(name.to_owned(), port));
+            }
+            let ips = self.resolver.resolve_v4(name, true).await?;
+            let ip = ips.first().context("no fake IP")?;
+            assert_eq!(ip.octets()[..2], [198, 18]);
+            Ok((*ip, port).into())
+        }
+
+        async fn send(&self, data: &[u8], dst: &SocksAddr) -> anyhow::Result<()> {
+            let packet = UdpPacket::new(data.to_vec(), src().into(), dst.clone());
+            self.packets.send(packet).await?;
+            Ok(())
+        }
+
+        /// Sends `data` to `dst` and returns the source that `server` sees.
+        async fn source_seen(
+            &self,
+            server: &tokio::net::UdpSocket,
+            data: &[u8],
+            dst: &SocksAddr,
+        ) -> anyhow::Result<SocketAddr> {
+            self.send(data, dst).await?;
+            let mut buf = [0; 64];
+            let received = server.recv_from(&mut buf);
+            let (n, from) =
+                tokio::time::timeout(Duration::from_secs(2), received).await??;
+            assert_eq!(&buf[..n], data);
+            Ok(from)
+        }
+
+        /// Sends a packet from `server` to `mapped` and returns the source that
+        /// the client sees.
+        async fn reply_source(
+            &mut self,
+            server: &tokio::net::UdpSocket,
+            mapped: SocketAddr,
+        ) -> anyhow::Result<SocksAddr> {
+            server.send_to(b"r", mapped).await?;
+            let reply =
+                tokio::time::timeout(Duration::from_secs(2), self.replies.recv())
+                    .await?
+                    .context("the session ended")?;
+            Ok(reply.src_addr)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_direct_lookup_does_not_block_other_names() -> anyhow::Result<()> {
+        for mode in [DNSMode::Normal, DNSMode::FakeIp] {
+            let mut client = DirectClient::new(mode).await?;
+            let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let port = server.local_addr()?.port();
+            let live = client.address("live.test", port).await?;
+            let slow = client.address("slow.test", port).await?;
+            let mapped = client.source_seen(&server, b"q", &live).await?;
+
+            client.send(b"q", &slow).await?;
+            let lookup = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.slow_lookups.recv(),
+            );
+            assert!(lookup.await?.is_some());
+
+            // The lookup is never answered. Both directions go on.
+            assert_eq!(client.reply_source(&server, mapped).await?, live);
+            assert_eq!(client.source_seen(&server, b"q", &live).await?, mapped);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_names_on_one_server_keep_their_replies() -> anyhow::Result<()> {
+        for mode in [DNSMode::Normal, DNSMode::FakeIp] {
+            let mut client = DirectClient::new(mode).await?;
+            let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let address = server.local_addr()?;
+            // An association for IPs is there first, and must not take the
+            // names.
+            let shared = client.source_seen(&server, b"q", &address.into()).await?;
+
+            let names = [
+                client.address("a.test", address.port()).await?,
+                client.address("b.test", address.port()).await?,
+            ];
+            let mut mapped = vec![];
+            for name in &names {
+                mapped.push(client.source_seen(&server, b"q", name).await?);
+            }
+            assert!(!mapped.contains(&shared));
+
+            let other = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let other_address = SocksAddr::from(other.local_addr()?);
+            for (mapped, name) in mapped.iter().zip(&names) {
+                // A third party must not be taken for the server.
+                let source = client.reply_source(&other, *mapped).await?;
+                assert_eq!(source, other_address);
+                assert_eq!(client.reply_source(&server, *mapped).await?, *name);
+            }
+
+            // IPs still share one source port.
+            let seen = client.source_seen(&other, b"q", &other_address).await?;
+            assert_eq!(seen, shared);
+        }
+        Ok(())
+    }
+
+    /// STUN by name has to find the port that peers, known by IP, are contacted
+    /// from.
+    #[tokio::test]
+    async fn stun_by_name_maps_the_port_of_ip_peers() -> anyhow::Result<()> {
+        for mode in [DNSMode::Normal, DNSMode::FakeIp] {
+            let mut client = DirectClient::new(mode).await?;
+            let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let other = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let peer_address = SocksAddr::from(peer.local_addr()?);
+            let port = server.local_addr()?.port();
+            let name = client.address("stun.test", port).await?;
+            let mapped = client.source_seen(&server, STUN, &name).await?;
+
+            // The peer may be first. It must not be taken for the STUN server.
+            assert_eq!(client.reply_source(&peer, mapped).await?, peer_address);
+            let seen = client.source_seen(&peer, b"q", &peer_address).await?;
+            assert_eq!(seen, mapped);
+            // Another STUN server has to find the same port.
+            let port = other.local_addr()?.port();
+            let second = client.address("other.test", port).await?;
+            assert_eq!(client.source_seen(&other, STUN, &second).await?, mapped);
+            // Other packets to a STUN server, such as TURN data, stay there.
+            assert_eq!(client.source_seen(&server, b"q", &name).await?, mapped);
+            assert_eq!(client.reply_source(&server, mapped).await?, name);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_first_stun_packet_moves_a_name_once() -> anyhow::Result<()> {
+        let mut client = DirectClient::new(DNSMode::FakeIp).await?;
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let address = server.local_addr()?;
+        let name = client.address("turn.test", address.port()).await?;
+        let own = client.source_seen(&server, b"q", &name).await?;
+
+        // There is no shared association yet, only the name's own one.
+        let shared = client.source_seen(&server, STUN, &name).await?;
+        assert_ne!(shared, own);
+        for data in [&b"q"[..], STUN, b"q"] {
+            assert_eq!(client.source_seen(&server, data, &name).await?, shared);
+        }
+        // Late replies to the first packet still arrive.
+        assert_eq!(client.reply_source(&server, own).await?, name);
+        let seen = client.source_seen(&server, b"q", &address.into()).await?;
+        assert_eq!(seen, shared);
+        Ok(())
+    }
+
+    /// Without fake IPs, the client's DNS queries give an IP a name for a
+    /// while. Its flow must not notice.
+    #[tokio::test]
+    async fn a_name_found_for_an_ip_keeps_its_port() -> anyhow::Result<()> {
+        use hickory_proto::{op, rr};
+
+        let mut client = DirectClient::new(DNSMode::Normal).await?;
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let address = server.local_addr()?;
+        let dst = SocksAddr::from(address);
+        let mapped = client.source_seen(&server, b"q", &dst).await?;
+
+        let mut query = op::Message::query();
+        query.add_query(op::Query::query(
+            rr::Name::from_ascii("a.test.")?,
+            rr::RecordType::A,
+        ));
+        client.resolver.exchange(&query).await?;
+        let found = client.resolver.cached_for(address.ip()).await;
+        assert_eq!(found.as_deref(), Some("a.test"));
+        assert_eq!(client.source_seen(&server, b"q", &dst).await?, mapped);
+        assert_eq!(client.reply_source(&server, mapped).await?, dst);
+        Ok(())
+    }
+
+    /// Rules that wait for DNS hold up the packets of their own flow only.
+    #[tokio::test]
+    async fn a_slow_dns_lookup_does_not_block_other_flows() -> anyhow::Result<()> {
+        use crate::{config::rule::RuleType, proxy::datagram::ChannelDatagram};
+        use tokio::net::UdpSocket;
+
+        let dns = UdpSocket::bind("127.0.0.1:0").await?;
+        let rule = RuleType::new("IP-CIDR", "127.0.0.0/8", PROXY_DIRECT, None)?;
+        let dispatcher = direct_dispatcher(
+            dns.local_addr()?,
+            DNSMode::Normal,
+            vec![rule],
+            RunMode::Rule,
+        )
+        .await?;
 
         let (replies, _inbound) = tokio::sync::mpsc::channel(8);
         let (client, packets) = tokio::sync::mpsc::channel(8);
@@ -2185,13 +2569,7 @@ mod tests {
                 if !buf[..n].windows(4).any(|label| label == b"slow") {
                     continue;
                 }
-                // The question ends 4 bytes after the root label.
-                let name = buf[12..n].iter().position(|b| *b == 0).unwrap_or(0);
-                let mut reply = buf[..12 + name + 5].to_vec();
-                reply[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
-                reply
-                    .extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
-                let _ = dns.send_to(&reply, from).await;
+                let _ = dns.send_to(&dns_reply(&buf[..n]), from).await;
             }
         });
         assert_eq!(received().await?, "slow 1");
