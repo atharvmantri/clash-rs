@@ -1,17 +1,20 @@
 ## Proxy E2E Throughput Tests
 
 CI builds the candidate ClashRS binary and the baseline (`master` by default)
-binary with `-C target-cpu=native` and compares both with the checksum-pinned
-Mihomo binary. All cores start once on non-overlapping loopback port offsets
-derived from [proxy-throughput.yaml](proxy-throughput.yaml) and share the same
-running server containers. Each protocol/transport has a named TCP tunnel
-listener on loopback whose `proxy` field selects that outbound directly and
-whose `target` is the iperf3 server on the Docker bridge gateway.
+binary once with `-C target-cpu=x86-64-v3` (portable across all GitHub-hosted
+`ubuntu-latest` x86_64 CPUs) and runs full proxy suites across 4 parallel
+shards, comparing candidate, baseline, and the checksum-pinned Mihomo binary on
+the same shard runner for each protocol. All cores start once on
+non-overlapping loopback port offsets derived from
+[proxy-throughput.yaml](proxy-throughput.yaml) and share the same running
+server containers. Each protocol/transport has a named TCP tunnel listener on
+loopback whose `proxy` field selects that outbound directly and whose `target`
+is the iperf3 server on the Docker bridge gateway.
 
 To reduce cloud-runner jitter and drift:
-- **Warmup omit & cooldown**: each sample runs `iperf3` with `-O 1 -t 4` by
+- **Warmup omit & cooldown**: each sample runs `iperf3` with `-O 1 -t 2` by
   default (discarding the first 1 s of TCP/TLS handshake and slow-start) with a
-  250 ms cooldown between samples.
+  100 ms cooldown between samples.
 - **Interleaved & rotated rounds**: within each case and direction, all cores
   are measured in alternating rounds with a rotating order (`A-B-C`, `B-C-A`,
   `C-A-B`), cancelling slow host drift.
@@ -19,12 +22,13 @@ To reduce cloud-runner jitter and drift:
   proxy core, and Docker server containers are pinned to disjoint CPU sets
   (pass `--no-cpu-pin` to disable).
 - **Adaptive extra runs & robust dispersion**: base `runs = 3`; for non-netem
-  cases, if any core's sample relative standard deviation exceeds 5%, all cores
-  synchronously run up to `--max-extra-runs` (default 2) extra rounds in that
-  direction, preserving separate upload/download run counts (`U/D` when they
-  differ). Reports show median ± scaled MAD (`1.4826 × median(|x - median|)`)
-  for `n ≥ 3` (falling back to sample standard deviation for `n = 2`), plus
-  propagated uncertainty on every ratio column (`ratio× ±σ`).
+  cases, if either ClashRS core's sample relative standard deviation exceeds
+  5%, all cores synchronously run up to `--max-extra-runs` (default 1) extra
+  round in that direction, preserving separate upload/download run counts
+  (`U/D` when they differ). Reports show median ± scaled MAD
+  (`1.4826 × median(|x - median|)`) for `n ≥ 3` (falling back to sample
+  standard deviation for `n = 2`), plus propagated uncertainty on every ratio
+  column (`ratio× ±σ`).
 
 Each sample gets a fresh, single-shot iperf3 server. A failed sample gets one
 retry, which is recorded in the core log. The driver verifies the proxy's
@@ -47,7 +51,8 @@ iperf3's separate control connection open throughout a five-second data sample.
   `none..head` to skip baseline and compare only against Mihomo. Leaving both
   `pr` and `commit_range` empty benchmarks the dispatched branch against Mihomo.
 - `cases`: optional comma-separated case filter (e.g. `anytls-tls,vless-grpc`).
-- `duration`, `omit`, `runs`: override sampling parameters (`4`, `1`, `3`).
+- `duration`, `omit`, `runs`: override sampling parameters (`2`, `1`, `3` for
+  proxy; `4`, `1`, `3` for TUN).
 - `post_comment`: when `true` and `pr` is set, posts or updates the results
   comment on that PR.
 
@@ -185,10 +190,12 @@ and `commit_range` inputs without a label.
    workflow `.github/workflows/_throughput-bench.yml`, which resolves the exact
    `base..candidate` pair via `.github/actions/resolve-bench-target` (for PRs,
    the merge commit and its first parent; for `workflow_dispatch`, the
-   requested `pr` or `commit_range`), builds both revisions with
+   requested `pr` or `commit_range`), builds both revisions once with
    `-p clash-rs --bin clash-rs --no-default-features --features standard` and
-   `target-cpu=native` on the same runner, and compares them directly without
-   relying on stale cross-runner baselines.
+   `-C target-cpu=x86-64-v3`, fans out full proxy suites across 4 parallel
+   shards (keeping candidate, baseline, and Mihomo on the same shard runner per
+   protocol), and merges results in an isolated `report` job before posting PR
+   comments.
 
 3. **Execution & variance reduction**:
    - Creates a veth pair (`veth0 <-> veth1 @ namespace`) with TEST-NET-1 IPs

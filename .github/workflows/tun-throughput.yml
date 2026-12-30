@@ -49,6 +49,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: throughput-tun-${{ github.event.pull_request.number || inputs.pr || inputs.commit_range || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   tun:
     if: >-

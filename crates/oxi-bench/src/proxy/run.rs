@@ -32,18 +32,21 @@ pub struct Args {
     mihomo: PathBuf,
     #[arg(long, default_value = "throughput-results.json")]
     output: PathBuf,
-    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..))]
     duration: u32,
     #[arg(long, default_value_t = 1)]
     omit: u32,
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..))]
     runs: u32,
-    #[arg(long, default_value_t = 2)]
+    #[arg(long, default_value_t = 1)]
     max_extra_runs: u32,
-    #[arg(long, default_value_t = 250)]
+    #[arg(long, default_value_t = 100)]
     cooldown_ms: u64,
     #[arg(long)]
     no_cpu_pin: bool,
+    /// Optional 1-indexed shard selector '<index>/<total>' (e.g. '1/4')
+    #[arg(long)]
+    shard: Option<String>,
     #[arg(long)]
     case: Vec<String>,
 }
@@ -53,6 +56,47 @@ struct Listener {
     proxy: String,
     listen: String,
     port: u16,
+}
+
+fn parse_shard(spec: &str) -> Result<(usize, usize)> {
+    let (idx, total) = spec.trim().split_once('/').with_context(|| {
+        format!("invalid shard '{spec}': expected <index>/<total>")
+    })?;
+    let idx: usize = idx
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid shard index in '{spec}'"))?;
+    let total: usize = total
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid shard total in '{spec}'"))?;
+    ensure!(total >= 1, "shard total must be >= 1");
+    ensure!(
+        (1..=total).contains(&idx),
+        "shard index {idx} out of range 1..={total}"
+    );
+    Ok((idx, total))
+}
+
+fn apply_shard(config: &mut Value, shard: (usize, usize)) -> Result<usize> {
+    let (index, total) = shard;
+    let listeners = config["listeners"]
+        .as_array_mut()
+        .context("invalid proxy template: missing listeners")?;
+    let count = listeners.len();
+    let start = (index - 1) * count / total;
+    let end = index * count / total;
+    let slice: Vec<Value> = listeners[start..end].to_vec();
+    let keep: HashSet<String> = slice
+        .iter()
+        .filter_map(|l| l["proxy"].as_str().map(str::to_owned))
+        .collect();
+    *listeners = slice;
+    let proxies = config["proxies"]
+        .as_array_mut()
+        .context("invalid proxy template: missing proxies")?;
+    proxies.retain(|p| p["name"].as_str().is_some_and(|n| keep.contains(n)));
+    Ok(keep.len())
 }
 
 fn config(selected: &[String]) -> Result<Value> {
@@ -351,7 +395,8 @@ impl Suite<'_> {
                         let extend = !is_netem
                             && round + 1 < max_rounds
                             && (0..runners.len()).any(|i| {
-                                core_errors[i].is_none()
+                                runners[i].core.starts_with("clash-rs")
+                                    && core_errors[i].is_none()
                                     && needs_extra_run(&samples[i])
                             });
                         if !extend {
@@ -468,6 +513,9 @@ fn wait_for_ssh(config: &Value) -> Result<()> {
 }
 
 fn open_results(path: &Path) -> Result<File> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
     const LOGS: [&str; 4] = [
         "throughput-servers.log",
         "throughput-clash-rs.log",
@@ -498,9 +546,18 @@ fn open_results(path: &Path) -> Result<File> {
 }
 
 pub fn run(args: Args) -> Result<()> {
-    let _ = max_rounds_for(args.runs, args.max_extra_runs, false)?;
+    let _ = max_rounds_for(args.runs, args.max_extra_runs, true)?;
     let mut template = config(&args.case)?;
+    if let Some(spec) = &args.shard {
+        let shard = parse_shard(spec)?;
+        let selected = apply_shard(&mut template, shard)?;
+        println!("Shard {}/{}: selected {selected} case(s)", shard.0, shard.1);
+    }
     let mut results = open_results(&args.output)?;
+    if template["listeners"].as_array().is_some_and(Vec::is_empty) {
+        println!("No cases assigned to this shard; exiting.");
+        return Ok(());
+    }
     let tmp = tempfile::tempdir()?;
     let cpu_layout = detect_cpu_layout(args.no_cpu_pin);
     if let Some(layout) = &cpu_layout {
@@ -762,6 +819,50 @@ mod tests {
             json!(base[0].port + PORT_STRIDE)
         );
         assert!(shift_listener_ports(&cfg, u16::MAX).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sharding_partitions_all_cases_without_overlap() -> Result<()> {
+        let full = config(&[])?;
+        let total_cases = full["listeners"]
+            .as_array()
+            .context("missing listeners")?
+            .len();
+        let mut seen = Vec::new();
+        for idx in 1..=4 {
+            let mut shard_cfg = full.clone();
+            let count =
+                apply_shard(&mut shard_cfg, parse_shard(&format!("{idx}/4"))?)?;
+            assert_eq!(
+                shard_cfg["listeners"]
+                    .as_array()
+                    .context("missing listeners")?
+                    .len(),
+                count
+            );
+            assert_eq!(
+                shard_cfg["proxies"]
+                    .as_array()
+                    .context("missing proxies")?
+                    .len(),
+                count
+            );
+            for l in shard_cfg["listeners"]
+                .as_array()
+                .context("missing listeners")?
+            {
+                seen.push(l["proxy"].as_str().context("missing proxy")?.to_owned());
+            }
+        }
+        assert_eq!(seen.len(), total_cases);
+        let unique: HashSet<_> = seen.iter().collect();
+        assert_eq!(unique.len(), total_cases);
+
+        assert!(parse_shard("0/4").is_err());
+        assert!(parse_shard("5/4").is_err());
+        assert!(parse_shard("1/0").is_err());
+        assert!(parse_shard("bad").is_err());
         Ok(())
     }
 }

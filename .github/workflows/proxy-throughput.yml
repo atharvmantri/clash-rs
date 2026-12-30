@@ -37,7 +37,7 @@ on:
         description: "Measurement seconds per sample (after omit)"
         required: false
         type: string
-        default: "4"
+        default: "2"
       omit:
         description: "Warmup seconds to omit per sample"
         required: false
@@ -56,6 +56,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: throughput-proxy-${{ github.event.pull_request.number || inputs.pr || inputs.commit_range || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   proxy:

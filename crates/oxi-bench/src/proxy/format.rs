@@ -30,6 +30,9 @@ pub struct Args {
     clash_revision: Option<String>,
     #[arg(long)]
     clash_master_revision: Option<String>,
+    /// Optional trailing note appended to the Markdown report
+    #[arg(long)]
+    note: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -478,6 +481,10 @@ pub fn run(args: Args) -> Result<()> {
     if let Some(env) = env {
         environment(&mut report, &env)?;
     }
+    if let Some(note) = args.note.filter(|s| !s.is_empty()) {
+        report.truncate(report.trim_end_matches('\n').len());
+        writeln!(report, "\n\n{note}")?;
+    }
     if let Some(url) = args.run_url {
         report.truncate(report.trim_end_matches('\n').len());
         writeln!(
@@ -549,6 +556,7 @@ mod tests {
                 compare_mihomo: Some("v1.2.3".into()),
                 clash_revision: None,
                 clash_master_revision: None,
+                note: None,
             })
         };
         fs::write(&results, row.to_string())?;
@@ -617,6 +625,7 @@ mod tests {
                 compare_mihomo: Some("v1.2.3".into()),
                 clash_revision: Some("abc1234".into()),
                 clash_master_revision: Some("def5678".into()),
+                note: Some("Executed across 4 parallel shards.".into()),
             })
         };
         assert!(run_report(&[pr.clone(), master.clone()]).is_err());
