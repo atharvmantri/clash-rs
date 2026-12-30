@@ -93,6 +93,7 @@ fn build_note(
     args: &Args,
     current: &Value,
     has_valid_baseline: bool,
+    compared: bool,
 ) -> Option<String> {
     if let Some(note) = &args.note {
         return Some(note.clone());
@@ -123,7 +124,7 @@ fn build_note(
                  is available{range_suffix}."
             ))
         }
-    } else if has_valid_baseline {
+    } else if compared {
         let heading = if args.baseline.is_none() {
             "Same-runner comparison"
         } else {
@@ -131,6 +132,11 @@ fn build_note(
         };
         Some(format!(
             "{heading}: `{base_rev}` -> `{cand_rev}`{range_suffix}."
+        ))
+    } else if has_valid_baseline {
+        Some(format!(
+            "No comparison available for `{cand_rev}` against `{base_rev}` \
+             (mismatched build profiles){range_suffix}."
         ))
     } else if args.expect_baseline || has_baseline_error {
         Some(format!(
@@ -153,7 +159,9 @@ pub fn run(args: Args) -> Result<ExitCode> {
     let has_valid_baseline = baseline.is_some();
     let (mut comment, regression) =
         report::render(&current, baseline.as_ref(), &args.baseline_label)?;
-    if let Some(note) = build_note(&args, &current, has_valid_baseline) {
+    if let Some(note) =
+        build_note(&args, &current, has_valid_baseline, regression.is_some())
+    {
         comment.push_str("\n\n");
         comment.push_str(&note);
         comment.push('\n');
@@ -405,6 +413,43 @@ mod tests {
         let report = fs::read_to_string(&output)?;
         assert!(report.contains("Comparison: `abc1234` -> `def5678`."));
         assert!(!report.contains("Same-runner comparison"));
+
+        // 2b. External --baseline with mismatched build profile uses
+        // no-comparison note.
+        let mismatched_base_path = dir.path().join("mismatched-base.json");
+        fs::write(
+            &mismatched_base_path,
+            json!({
+                "build_profile": "detailed-release",
+                "tun": {"throughput_bps": 2.0e9},
+            })
+            .to_string(),
+        )?;
+        assert_eq!(
+            run(Args {
+                current: dir.path().join("curr.json"),
+                baseline: Some(mismatched_base_path),
+                baseline_label: "abc1234".into(),
+                candidate_label: Some("def5678".into()),
+                range_note: None,
+                expect_baseline: false,
+                note: None,
+                output: output.clone(),
+                fail_on_regression: None,
+            })?,
+            ExitCode::SUCCESS
+        );
+        let report = fs::read_to_string(&output)?;
+        assert!(
+            report.contains(
+                "Skipped comparison with the `detailed-release` baseline."
+            )
+        );
+        assert!(report.contains(
+            "No comparison available for `def5678` against `abc1234` (mismatched \
+             build profiles)."
+        ));
+        assert!(!report.contains("Comparison: `abc1234` -> `def5678`"));
 
         // 3. Missing candidate TUN with valid embedded baseline reports
         //    candidate failure.
