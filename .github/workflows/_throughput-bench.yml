@@ -1,0 +1,431 @@
+name: Shared Throughput Benchmark
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: "Benchmark mode: 'proxy' or 'tun'"
+        required: true
+        type: string
+      pr:
+        description: "Optional PR number (overrides commit_range)"
+        required: false
+        type: string
+        default: ""
+      commit_range:
+        description: "Optional commit/branch range 'base..head'"
+        required: false
+        type: string
+        default: ""
+      cases:
+        description: "Optional comma-separated proxy case names (proxy mode only)"
+        required: false
+        type: string
+        default: ""
+      duration:
+        description: "Measurement seconds per sample (default 4)"
+        required: false
+        type: string
+        default: ""
+      omit:
+        description: "Warmup seconds to omit per sample (default 1)"
+        required: false
+        type: string
+        default: ""
+      runs:
+        description: "Base runs per core/direction (default 3)"
+        required: false
+        type: string
+        default: ""
+      post_comment:
+        description: "Post results as a comment on the target PR (workflow_dispatch with pr only)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: ${{ inputs.mode == 'tun' && 'TUN Throughput Benchmark' || 'Proxy E2E Throughput' }}
+    permissions:
+      contents: read
+    env:
+      RUSTFLAGS: "--cfg tokio_unstable -C target-cpu=native"
+      MIHOMO_VERSION: v1.19.34
+      BUILD_PROFILE_LABEL: "release (standard, target-cpu=native)"
+      THROUGHPUT_RESULTS_FILE: ${{ github.workspace }}/throughput-results.json
+    concurrency:
+      group: throughput-${{ inputs.mode }}-${{ github.event.pull_request.number || inputs.pr || inputs.commit_range || github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout harness
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Resolve target commit range
+        id: resolve
+        uses: ./.github/actions/resolve-bench-target
+        with:
+          pr: ${{ inputs.pr }}
+          commit_range: ${{ inputs.commit_range }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Validate benchmark options
+        id: opts
+        env:
+          MODE: ${{ inputs.mode }}
+          INPUT_CASES: ${{ inputs.cases }}
+          INPUT_DURATION: ${{ inputs.duration }}
+          INPUT_OMIT: ${{ inputs.omit }}
+          INPUT_RUNS: ${{ inputs.runs }}
+        run: |
+          set -euo pipefail
+          [[ "$MODE" == "proxy" || "$MODE" == "tun" ]] || { echo "Invalid mode: $MODE" >&2; exit 1; }
+          duration="${INPUT_DURATION:-4}"
+          omit="${INPUT_OMIT:-1}"
+          runs="${INPUT_RUNS:-3}"
+          [[ "$duration" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid duration: $duration" >&2; exit 1; }
+          [[ "$omit" =~ ^[0-9]+$ ]] || { echo "Invalid omit: $omit" >&2; exit 1; }
+          [[ "$runs" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid runs: $runs" >&2; exit 1; }
+          {
+            echo "cases=$INPUT_CASES"
+            echo "duration=$duration"
+            echo "omit=$omit"
+            echo "runs=$runs"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout candidate revision
+        if: steps.resolve.outputs.candidate_dir != '.'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.resolve.outputs.candidate_fetch }}
+          path: candidate-src
+          persist-credentials: false
+
+      - name: Checkout baseline revision
+        if: steps.resolve.outputs.base_fetch != ''
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.resolve.outputs.base_fetch }}
+          path: master-src
+          persist-credentials: false
+
+      - name: Finalize revisions
+        id: revs
+        env:
+          CANDIDATE_DIR: ${{ steps.resolve.outputs.candidate_dir }}
+          HAS_BASE: ${{ steps.resolve.outputs.base_fetch != '' }}
+        run: |
+          set -euo pipefail
+          cand_full="$(git -C "$CANDIDATE_DIR" rev-parse HEAD)"
+          cand_short="$(git -C "$CANDIDATE_DIR" rev-parse --short HEAD)"
+          compare_base="false"
+          base_short=""
+          if [[ "$HAS_BASE" == "true" ]]; then
+            base_full="$(git -C master-src rev-parse HEAD)"
+            base_short="$(git -C master-src rev-parse --short HEAD)"
+            if [[ "$cand_full" == "$base_full" ]]; then
+              echo "Candidate and baseline resolve to the same commit ($cand_short); skipping duplicate baseline build."
+            else
+              compare_base="true"
+            fi
+          fi
+          {
+            echo "candidate_short=$cand_short"
+            echo "base_short=$base_short"
+            echo "compare_base=$compare_base"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Prepare benchmark dependencies
+        id: prepare
+        working-directory: ${{ runner.temp }}
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y cmake libclang-dev protobuf-compiler iperf3 iproute2
+          iperf3 --version
+          if [[ "$MODE" == "proxy" ]]; then
+            curl -fsSL --retry 3 -o mihomo.gz \
+              "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-linux-amd64-${MIHOMO_VERSION}.gz"
+            echo "223fab877e5795ce780ba39902e5f0b1113c1256ae244a7160f1165e017e9ccc  mihomo.gz" | sha256sum --check
+            gzip -dc mihomo.gz > mihomo
+            chmod +x mihomo
+            ./mihomo -v
+          else
+            sudo modprobe tun
+            ls -la /dev/net/tun
+            uname -a
+            sudo ip netns list || echo "No namespaces yet"
+          fi
+          # Keep native Cargo objects on runners with the same CPU target and features.
+          echo "cpu=$(gcc -march=native -Q --help=target | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: throughput-${{ steps.prepare.outputs.cpu }}
+          save-if: ${{ github.event_name != 'workflow_dispatch' || (inputs.pr == '' && inputs.commit_range == '') }}
+
+      - name: Test and build oxi-bench
+        env:
+          RUSTFLAGS: ""
+          CARGO_TARGET_DIR: ${{ runner.temp }}/oxi-bench-target
+        run: |
+          cargo test --manifest-path crates/oxi-bench/Cargo.toml --locked
+          cargo build --release --manifest-path crates/oxi-bench/Cargo.toml --locked
+          cp "$CARGO_TARGET_DIR/release/oxi-bench" "$RUNNER_TEMP/oxi-bench"
+
+      # Build `standard` (identical to default features minus embedded web dashboard)
+      # so throughput runs do not trigger npm builds or cross-checkout RustEmbed issues.
+      # Do NOT use --all-features: `telemetry` writes Chrome traces and distorts throughput.
+      - name: Build candidate ClashRS for the runner CPU
+        working-directory: ${{ steps.resolve.outputs.candidate_dir }}
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          cargo build --release --locked -p clash-rs --bin clash-rs --no-default-features --features standard
+          cp "$CARGO_TARGET_DIR/release/clash-rs" "$RUNNER_TEMP/clash-rs-candidate"
+
+      - name: Build baseline ClashRS for the runner CPU
+        if: steps.revs.outputs.compare_base == 'true'
+        working-directory: master-src
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          cargo build --release --locked -p clash-rs --bin clash-rs --no-default-features --features standard
+          cp "$CARGO_TARGET_DIR/release/clash-rs" "$RUNNER_TEMP/clash-rs-baseline"
+
+      - name: Run proxy throughput comparison
+        id: measure_proxy
+        if: inputs.mode == 'proxy'
+        env:
+          COMPARE_BASE: ${{ steps.revs.outputs.compare_base }}
+          CASES: ${{ steps.opts.outputs.cases }}
+          DURATION: ${{ steps.opts.outputs.duration }}
+          OMIT: ${{ steps.opts.outputs.omit }}
+          RUNS: ${{ steps.opts.outputs.runs }}
+        run: |
+          set -euo pipefail
+          args=(
+            proxy run
+            --clash-rs "$RUNNER_TEMP/clash-rs-candidate"
+            --mihomo "$RUNNER_TEMP/mihomo"
+            --output "$THROUGHPUT_RESULTS_FILE"
+            --duration "$DURATION"
+            --omit "$OMIT"
+            --runs "$RUNS"
+          )
+          if [[ "$COMPARE_BASE" == "true" ]]; then
+            args+=(--clash-rs-master "$RUNNER_TEMP/clash-rs-baseline")
+          fi
+          if [[ -n "$CASES" ]]; then
+            IFS=',' read -ra case_list <<< "$CASES"
+            for item in "${case_list[@]}"; do
+              trimmed="${item//[[:space:]]/}"
+              if [[ -n "$trimmed" ]]; then
+                args+=(--case "$trimmed")
+              fi
+            done
+          fi
+          "$RUNNER_TEMP/oxi-bench" "${args[@]}"
+
+      - name: Run TUN throughput comparison
+        id: measure_tun
+        if: inputs.mode == 'tun'
+        env:
+          COMPARE_BASE: ${{ steps.revs.outputs.compare_base }}
+          BENCH_DURATION: ${{ steps.opts.outputs.duration }}
+          BENCH_OMIT: ${{ steps.opts.outputs.omit }}
+          BENCH_RUNS: ${{ steps.opts.outputs.runs }}
+        run: |
+          set -euo pipefail
+          args=(
+            tun run
+            --binary "$RUNNER_TEMP/clash-rs-candidate"
+            --config bench/tun-benchmark.yaml
+            --duration "$BENCH_DURATION"
+            --omit "$BENCH_OMIT"
+            --runs "$BENCH_RUNS"
+            --build-profile "$BUILD_PROFILE_LABEL"
+            --output "$THROUGHPUT_RESULTS_FILE"
+          )
+          if [[ "$COMPARE_BASE" == "true" ]]; then
+            args+=(--baseline-binary "$RUNNER_TEMP/clash-rs-baseline")
+          fi
+          "$RUNNER_TEMP/oxi-bench" "${args[@]}" || {
+            status=$?
+            echo "TUN benchmark failed with exit code: $status"
+            if [ -f "$THROUGHPUT_RESULTS_FILE" ]; then
+              echo "=== $THROUGHPUT_RESULTS_FILE ==="
+              cat "$THROUGHPUT_RESULTS_FILE"
+            fi
+            for log in clash-rs-bench.log clash-rs-bench-baseline.log; do
+              if [ -f "$log" ]; then
+                echo "=== $log (tail) ==="
+                tail -50 "$log"
+              fi
+            done
+            exit "$status"
+          }
+
+      - name: Format results as Markdown
+        if: always()
+        env:
+          MODE: ${{ inputs.mode }}
+          WORKFLOW_RUN_URL: "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          PROXY_COMPLETE: ${{ steps.measure_proxy.outcome == 'success' }}
+          COMPARE_BASE: ${{ steps.revs.outputs.compare_base }}
+          CANDIDATE_REV: ${{ steps.revs.outputs.candidate_short }}
+          BASE_REV: ${{ steps.revs.outputs.base_short }}
+          RANGE_NOTE: ${{ steps.resolve.outputs.range_note }}
+        run: |
+          set -euo pipefail
+          if [[ ! -x "$RUNNER_TEMP/oxi-bench" ]]; then
+            echo "oxi-bench binary was not built; skipping report formatting."
+            exit 0
+          fi
+          if [[ ! -f "$THROUGHPUT_RESULTS_FILE" ]]; then
+            echo "No $THROUGHPUT_RESULTS_FILE produced; skipping report formatting."
+            exit 0
+          fi
+          if [[ "$MODE" == "proxy" ]]; then
+            status=0
+            fmt_args=(
+              proxy format
+              "$THROUGHPUT_RESULTS_FILE"
+              --output report.md
+              --run-url "$WORKFLOW_RUN_URL"
+              --collect-env
+              --compare-mihomo "$MIHOMO_VERSION"
+            )
+            if [[ -n "$CANDIDATE_REV" ]]; then
+              fmt_args+=(--clash-revision "$CANDIDATE_REV")
+            fi
+            if [[ "$COMPARE_BASE" == "true" && -n "$BASE_REV" ]]; then
+              fmt_args+=(--clash-master-revision "$BASE_REV")
+            fi
+            "$RUNNER_TEMP/oxi-bench" "${fmt_args[@]}" || status=$?
+            if [[ "$PROXY_COMPLETE" != "true" ]]; then
+              echo -e '\n⚠️ Measurement did not complete successfully. See the per-core logs for failed cases.' >> report.md
+            fi
+            cat report.md >> "$GITHUB_STEP_SUMMARY"
+            exit "$status"
+          else
+            fmt_args=(
+              tun compare
+              --current "$THROUGHPUT_RESULTS_FILE"
+              --output report.md
+              --candidate-label "$CANDIDATE_REV"
+              --range-note "$RANGE_NOTE"
+            )
+            if [[ "$COMPARE_BASE" == "true" ]]; then
+              fmt_args+=(--expect-baseline --baseline-label "$BASE_REV")
+            fi
+            "$RUNNER_TEMP/oxi-bench" "${fmt_args[@]}"
+            cat report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload result artifacts
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ${{ inputs.mode }}-throughput-results
+          path: |
+            report.md
+            ${{ env.THROUGHPUT_RESULTS_FILE }}
+            throughput-*.log
+            clash-rs-bench*.log
+          retention-days: 30
+
+  comment:
+    name: ${{ inputs.mode == 'tun' && 'Post PR TUN Benchmark Comment' || 'Post PR Throughput Comment' }}
+    needs: [benchmark]
+    if: >-
+      ${{ always() && !cancelled() && needs.benchmark.result != 'skipped' &&
+          ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+           (github.event_name == 'workflow_dispatch' && inputs.post_comment == true && inputs.pr != '')) }}
+    permissions:
+      pull-requests: write
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download benchmark report artifact
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: ${{ inputs.mode }}-throughput-results
+          pattern: report.md
+          path: report
+
+      - name: Post PR comment
+        uses: actions/github-script@v9
+        env:
+          MODE: ${{ inputs.mode }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_PR: ${{ github.event.pull_request.number }}
+          INPUT_PR: ${{ inputs.pr }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const rawPr = process.env.EVENT_NAME === 'pull_request'
+              ? process.env.EVENT_PR
+              : (process.env.INPUT_PR || '').trim();
+            if (!/^[1-9][0-9]*$/.test(rawPr)) {
+              core.setFailed(`Invalid PR number for comment target: ${rawPr}`);
+              return;
+            }
+            const issueNumber = Number(rawPr);
+            const isTun = process.env.MODE === 'tun';
+            const marker = isTun
+              ? 'TUN Throughput Benchmark Results'
+              : 'Proxy Throughput Results';
+            const artifactName = `${process.env.MODE}-throughput-results`;
+
+            let body;
+            if (fs.existsSync('report/report.md')) {
+              body = fs.readFileSync('report/report.md', 'utf8');
+            } else {
+              body = `## ${isTun ? '🚀' : '📊'} ${marker}\n\n⚠️ No results produced — check workflow logs.`;
+            }
+
+            if (!isTun) {
+              const runUrl = `https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+              body += '\n\n<details><summary>Full test log</summary>\n\n';
+              body += `Download the \`${artifactName}\` artifact from the [workflow run](${runUrl}) for the full log.\n\n</details>`;
+            }
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              per_page: 100,
+            });
+
+            const existing = comments.find(c =>
+              c.user.type === 'Bot' &&
+              c.body.includes(marker)
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issueNumber,
+                body,
+              });
+            }
