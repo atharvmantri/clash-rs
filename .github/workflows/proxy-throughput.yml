@@ -58,7 +58,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: throughput-proxy-${{ github.event.pull_request.number || inputs.pr || inputs.commit_range || github.ref }}
+  group: >-
+    ${{
+      (github.event_name != 'pull_request' ||
+       (contains(github.event.pull_request.labels.*.name, 'ci:proxy') &&
+        (github.event.action != 'labeled' || github.event.label.name == 'ci:proxy')))
+      && format('throughput-proxy-{0}', github.event.pull_request.number || inputs.pr || inputs.commit_range || github.ref)
+      || format('throughput-proxy-skip-{0}', github.run_id)
+    }}
   cancel-in-progress: true
 
 jobs:

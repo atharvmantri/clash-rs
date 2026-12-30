@@ -276,7 +276,7 @@ jobs:
           set -euo pipefail
           out_dir="shard-${SHARD}"
           mkdir -p "$out_dir"
-          (grep -m1 '^model name' /proc/cpuinfo | cut -d: -f2- | xargs || uname -m) > "$out_dir/cpu.txt"
+          "$RUNNER_TEMP/bin/oxi-bench" proxy env > "$out_dir/env.json"
           args=(
             proxy run
             --clash-rs "$RUNNER_TEMP/bin/clash-rs-candidate"
@@ -418,20 +418,25 @@ jobs:
 
           if [[ "$MODE" == "proxy" ]]; then
             cat "${result_files[@]}" > throughput-results.json
+            mapfile -t env_files < <(find shards -maxdepth 2 -name 'env.json' 2>/dev/null | sort -V)
+            env_json=""
             note=""
             if [[ "$SHARD_TOTAL" -gt 1 ]]; then
               cpu_parts=()
-              mapfile -t cpu_files < <(find shards -maxdepth 2 -name 'cpu.txt' 2>/dev/null | sort -V)
-              for cpu_file in "${cpu_files[@]}"; do
-                shard_name="$(basename "$(dirname "$cpu_file")")"
-                cpu_val="$(tr -d '\r\n' < "$cpu_file")"
+              for env_file in "${env_files[@]}"; do
+                shard_name="$(basename "$(dirname "$env_file")")"
+                cpu_val="$(jq -r '.cpu // "unknown"' "$env_file")"
                 cpu_parts+=("${shard_name}: ${cpu_val}")
               done
               note="Executed across ${SHARD_TOTAL} parallel \`ubuntu-latest\` shards (\`target-cpu=x86-64-v3\`). Each protocol's PR / master / Mihomo ratios were measured on the same shard runner."
               if [ "${#cpu_parts[@]}" -gt 0 ]; then
                 joined="$(printf '%s; ' "${cpu_parts[@]}")"
-                note="${note} Shard CPUs: ${joined%; }."
+                shard_cpus="${joined%; }"
+                note="${note} Shard CPUs: ${shard_cpus}."
+                env_json="$(jq -c --arg cpu "$shard_cpus" '.cpu = $cpu' "${env_files[0]}")"
               fi
+            elif [ "${#env_files[@]}" -gt 0 ]; then
+              env_json="$(cat "${env_files[0]}")"
             fi
 
             status=0
@@ -440,9 +445,11 @@ jobs:
               throughput-results.json
               --output report.md
               --run-url "$WORKFLOW_RUN_URL"
-              --collect-env
               --compare-mihomo "$MIHOMO_VERSION"
             )
+            if [[ -n "$env_json" ]]; then
+              fmt_args+=(--env-json "$env_json")
+            fi
             if [[ -n "$CANDIDATE_REV" ]]; then
               fmt_args+=(--clash-revision "$CANDIDATE_REV")
             fi
