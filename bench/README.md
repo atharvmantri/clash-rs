@@ -311,3 +311,28 @@ cargo clippy --manifest-path crates/oxi-bench/Cargo.toml --all-targets -- -D war
 - `bench/proxy-throughput.yaml` - Proxy E2E listener/outbound template
 - `bench/throughput-servers.yaml` - Docker server fixtures for proxy throughput
 - `bench/tun-benchmark.yaml` - CI TUN benchmark configuration
+
+## CodSpeed CPU Benchmarks
+
+CodSpeed tracks deterministic CPU performance for the Rust benchmark targets in
+`clash-lib/benches/` on pushes to `master`, pull requests, and manual
+`workflow_dispatch` runs. The workflow is `.github/workflows/codspeed.yml` and
+uses the CodSpeed simulation instrument through `CodSpeedHQ/action@v5`; it is
+independent of the proxy/TUN throughput workflows above.
+
+The initial `config` benchmark target measures YAML parsing and internal
+conversion of minimal and 1000-rule configurations through the public
+`clash_lib` config API. Benchmarks use `codspeed-criterion-compat` under the
+`criterion` dependency name, enabled through the `bench` feature. Run them
+locally with:
+
+```sh
+cargo install cargo-codspeed --locked
+cargo codspeed build -p clash-lib --features bench --locked
+cargo codspeed run
+```
+
+`cargo bench -p clash-lib --features bench --bench config` runs the same suite
+through the standard Criterion passthrough. Add new targets under
+`clash-lib/benches/` with `harness = false` and `required-features = ["bench"]`
+in `clash-lib/Cargo.toml`.
