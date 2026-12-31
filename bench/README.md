@@ -315,24 +315,39 @@ cargo clippy --manifest-path crates/oxi-bench/Cargo.toml --all-targets -- -D war
 ## CodSpeed CPU Benchmarks
 
 CodSpeed tracks deterministic CPU performance for the Rust benchmark targets in
-`clash-lib/benches/` on pushes to `master`, pull requests, and manual
-`workflow_dispatch` runs. The workflow is `.github/workflows/codspeed.yml` and
-uses the CodSpeed simulation instrument through `CodSpeedHQ/action@v5`; it is
-independent of the proxy/TUN throughput workflows above.
+`clash-lib/benches/` and `clash-netstack/benches/` on pushes to `master`, pull
+requests, and manual `workflow_dispatch` runs. The workflow is
+`.github/workflows/codspeed.yml` and uses the CodSpeed simulation instrument
+through `CodSpeedHQ/action@v5`; it is independent of the proxy/TUN throughput
+workflows above.
 
-The initial `config` benchmark target measures YAML parsing and internal
-conversion of minimal and 1000-rule configurations through the public
-`clash_lib` config API. Benchmarks use `codspeed-criterion-compat` under the
-`criterion` dependency name, enabled through the `bench` feature. Run them
-locally with:
+The benchmark targets cover CPU-bound paths that stay self-contained without
+network, Docker, root, or TUN devices:
+
+- `clash-lib/benches/codspeed.rs`: `config/*` parses and converts minimal and
+  1000-rule YAML configurations; `geosite/*` decodes/validates a synthetic
+  16x512 geosite dataset, builds its matcher, and checks suffix/exact/plain/
+  regex hits and misses; `router/*` builds and matches 1000-rule domain and
+  suffix batches plus a 512-rule IP-CIDR batch; `proxy_quality/*` records first
+  responses on a full sample ring and records at eviction capacity.
+- `clash-netstack/benches/poll_read.rs`: `netstack/poll_read_*` exercises
+  `TcpStream::poll_read` into an uninitialized 64 KiB `ReadBuf` with 4 KiB and
+  64 KiB chunks, covering the ring-buffer read path without zeroing the full
+  destination buffer.
+
+Benchmarks use `codspeed-criterion-compat` under the `criterion` dependency
+name, enabled through the `bench` feature. Internal fixture helpers live in
+`clash-lib/src/bench.rs` and `clash-netstack/src/bench.rs` and are compiled only
+with that feature. Run the suites locally with:
 
 ```sh
 cargo install cargo-codspeed --locked
-cargo codspeed build -p clash-lib --features bench --locked
+cargo codspeed build -p clash-lib -p watfaq-netstack --features bench --locked
 cargo codspeed run
 ```
 
-`cargo bench -p clash-lib --features bench --bench config` runs the same suite
-through the standard Criterion passthrough. Add new targets under
-`clash-lib/benches/` with `harness = false` and `required-features = ["bench"]`
-in `clash-lib/Cargo.toml`.
+`cargo bench -p clash-lib --features bench --bench codspeed` and
+`cargo bench -p watfaq-netstack --features bench --bench poll_read` run the same
+suites through the standard Criterion passthrough. Add new targets with
+`harness = false` and `required-features = ["bench"]` in the crate's
+`Cargo.toml`.

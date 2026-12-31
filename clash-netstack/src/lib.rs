@@ -15,6 +15,10 @@ mod tcp_listener;
 mod tcp_stream;
 mod udp_socket;
 
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub mod bench;
+
 pub use stack::{
     NetStack, NetStackOptions, Packet, StackSplitSink, StackSplitStream,
 };

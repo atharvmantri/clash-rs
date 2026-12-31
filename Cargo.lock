@@ -12632,6 +12632,7 @@ name = "watfaq-netstack"
 version = "0.5.1"
 dependencies = [
  "bytes",
+ "codspeed-criterion-compat",
  "env_logger",
  "etherparse 0.21.2",
  "futures",
